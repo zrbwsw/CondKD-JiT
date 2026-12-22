@@ -1,0 +1,403 @@
+diff --git a/denoiser.py b/denoiser.py
+index e6c3ff29ec58436e5939b8e9f8e136ca33c61103..aeea29234343e9c4da958d7c64e85b71aa84561e 100644
+--- a/denoiser.py
++++ b/denoiser.py
+@@ -1,6 +1,7 @@
+ import torch
+ import torch.nn as nn
+ from model_jit import JiT_models
++from patch_condkd import PatchCondKD
+ 
+ 
+ class Denoiser(nn.Module):
+@@ -16,6 +17,14 @@ class Denoiser(nn.Module):
+             attn_drop=args.attn_dropout,
+             proj_drop=args.proj_dropout,
+         )
++        self.kd = None
++        if getattr(args, "condkd", False):
++            if args.model != "JiT-B/16" or args.img_size != 256:
++                raise ValueError("CondKD v1 supports JiT-B/16 at 256px")
++            if not args.kd_weight > 0:
++                raise ValueError("For the baseline, omit --condkd")
++            self.kd_weight = args.kd_weight
++            self.kd = PatchCondKD(args.kd_group_batch, args.kd_checkpoint)
+         self.img_size = args.img_size
+         self.num_classes = args.class_num
+ 
+@@ -46,7 +55,7 @@ class Denoiser(nn.Module):
+         z = torch.randn(n, device=device) * self.P_std + self.P_mean
+         return torch.sigmoid(z)
+ 
+-    def forward(self, x, labels):
++    def forward(self, x, labels, teacher=None):
+         labels_dropped = self.drop_labels(labels) if self.training else labels
+ 
+         t = self.sample_t(x.size(0), device=x.device).view(-1, *([1] * (x.ndim - 1)))
+@@ -55,14 +64,23 @@ class Denoiser(nn.Module):
+         z = t * x + (1 - t) * e
+         v = (x - z) / (1 - t).clamp_min(self.t_eps)
+ 
+-        x_pred = self.net(z, t.flatten(), labels_dropped)
++        if self.kd is None:
++            x_pred = self.net(z, t.flatten(), labels_dropped)
++        else:
++            if teacher is None:
++                raise ValueError("Missing frozen DINOv2 tokens")
++            x_pred, h4 = self.net(z, t.flatten(), labels_dropped, return_h4=True)
+         v_pred = (x_pred - z) / (1 - t).clamp_min(self.t_eps)
+ 
+         # l2 loss
+         loss = (v - v_pred) ** 2
+         loss = loss.mean(dim=(1, 2, 3)).mean()
+ 
+-        return loss
++        if self.kd is None:
++            return loss
++        kd_loss = self.kd(h4, teacher, t.flatten())
++        total = loss + self.kd_weight * kd_loss
++        return total, loss.detach(), kd_loss.detach()
+ 
+     @torch.no_grad()
+     def generate(self, labels):
+diff --git a/engine_jit.py b/engine_jit.py
+index 8a346ba0ab824bb036961dd143359b645e834340..ff4a8a5c179e77d0e4b2632a5b3afed4f865b259 100644
+--- a/engine_jit.py
++++ b/engine_jit.py
+@@ -11,9 +11,10 @@ import util.misc as misc
+ import util.lr_sched as lr_sched
+ import torch_fidelity
+ import copy
++from patch_condkd import teacher_tokens
+ 
+ 
+-def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, epoch, log_writer=None, args=None):
++def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, epoch, log_writer=None, args=None, teacher=None):
+     model.train(True)
+     metric_logger = misc.MetricLogger(delimiter="  ")
+     metric_logger.add_meter('lr', misc.SmoothedValue(window_size=1, fmt='{value:.6f}'))
+@@ -35,7 +36,11 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
+         labels = labels.to(device, non_blocking=True)
+ 
+         with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+-            loss = model(x, labels)
++            if teacher is None:
++                loss = model(x, labels)
++            else:
++                targets = teacher_tokens(teacher, x)
++                loss, pixel_loss, kd_loss = model(x, labels, targets)
+ 
+         loss_value = loss.item()
+         if not math.isfinite(loss_value):
+@@ -51,6 +56,11 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
+         model_without_ddp.update_ema()
+ 
+         metric_logger.update(loss=loss_value)
++        if teacher is not None:
++            metric_logger.update(pixel=pixel_loss.item(), kd=kd_loss.item())
++            if data_iter_step % args.log_freq == 0:
++                pixel_avg = misc.all_reduce_mean(pixel_loss.item())
++                kd_avg = misc.all_reduce_mean(kd_loss.item())
+         lr = optimizer.param_groups[0]["lr"]
+         metric_logger.update(lr=lr)
+ 
+@@ -61,6 +71,9 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
+             epoch_1000x = int((data_iter_step / len(data_loader) + epoch) * 1000)
+             if data_iter_step % args.log_freq == 0:
+                 log_writer.add_scalar('train_loss', loss_value_reduce, epoch_1000x)
++                if teacher is not None:
++                    log_writer.add_scalar('train_pixel', pixel_avg, epoch_1000x)
++                    log_writer.add_scalar('train_condkd', kd_avg, epoch_1000x)
+                 log_writer.add_scalar('lr', lr, epoch_1000x)
+ 
+ 
+diff --git a/main_jit.py b/main_jit.py
+index cb630d4c9e1f20db53c2fa03626ff689b8001a47..0b3fb3f97dee4f142ab45fff472fe5dcce7beba3 100644
+--- a/main_jit.py
++++ b/main_jit.py
+@@ -18,6 +18,7 @@ import copy
+ from engine_jit import train_one_epoch, evaluate
+ 
+ from denoiser import Denoiser
++from patch_condkd import build_teacher
+ 
+ 
+ def get_args_parser():
+@@ -30,6 +31,14 @@ def get_args_parser():
+     parser.add_argument('--attn_dropout', type=float, default=0.0, help='Attention dropout rate')
+     parser.add_argument('--proj_dropout', type=float, default=0.0, help='Projection dropout rate')
+ 
++    # Patch-wise CondKD v1
++    parser.add_argument('--condkd', action='store_true')
++    parser.add_argument('--kd_weight', type=float, default=0.5)
++    parser.add_argument('--kd_group_batch', type=int, default=12)
++    parser.add_argument('--kd_checkpoint', action='store_true')
++    parser.add_argument('--dino_repo', type=str, default='')
++    parser.add_argument('--dino_weights', type=str, default='')
++
+     # training
+     parser.add_argument('--epochs', default=200, type=int)
+     parser.add_argument('--warmup_epochs', type=int, default=5, metavar='N',
+@@ -218,6 +227,11 @@ def main(args):
+                 evaluate(model_without_ddp, args, 0, batch_size=args.gen_bsz, log_writer=log_writer)
+         return
+ 
++    # Frozen teacher stays outside the student DDP module, optimizer and EMAs.
++    teacher = None
++    if args.condkd:
++        teacher = build_teacher(args.dino_repo, args.dino_weights, device)
++
+     # Training loop
+     print(f"Start training for {args.epochs} epochs")
+     start_time = time.time()
+@@ -225,7 +239,8 @@ def main(args):
+         if args.distributed:
+             data_loader_train.sampler.set_epoch(epoch)
+ 
+-        train_one_epoch(model, model_without_ddp, data_loader_train, optimizer, device, epoch, log_writer=log_writer, args=args)
++        train_one_epoch(model, model_without_ddp, data_loader_train, optimizer, device, epoch, log_writer=log_writer, args=args,
++                        teacher=teacher)
+ 
+         # Save checkpoint periodically
+         if epoch % args.save_last_freq == 0 or epoch + 1 == args.epochs:
+diff --git a/model_jit.py b/model_jit.py
+index d2f53abca0a1788439f380b4fce115cc38c415e2..6249e9417758db99c4118f740c190045732c9128 100644
+--- a/model_jit.py
++++ b/model_jit.py
+@@ -328,7 +328,7 @@ class JiT(nn.Module):
+         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
+         return imgs
+ 
+-    def forward(self, x, t, y):
++    def forward(self, x, t, y, *, return_h4=False):
+         """
+         x: (N, C, H, W)
+         t: (N,)
+@@ -342,6 +342,7 @@ class JiT(nn.Module):
+         # forward JiT
+         x = self.x_embedder(x)
+         x += self.pos_embed
++        h4 = None
+ 
+         for i, block in enumerate(self.blocks):
+             # in-context
+@@ -351,12 +352,16 @@ class JiT(nn.Module):
+                 x = torch.cat([in_context_tokens, x], dim=1)
+             x = block(x, c, self.feat_rope if i < self.in_context_start else self.feat_rope_incontext)
+ 
++            if return_h4 and i == 3:
++                # JiT-B/16 inserts the 32 prefix tokens before block 5.
++                h4 = x
++
+         x = x[:, self.in_context_len:]
+ 
+         x = self.final_layer(x, c)
+         output = self.unpatchify(x, self.patch_size)
+ 
+-        return output
++        return (output, h4) if return_h4 else output
+ 
+ 
+ def JiT_B_16(**kwargs):
+diff --git a/patch_condkd.py b/patch_condkd.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..95ca6b4740d0a9caef7df2b9a6810a01c4fdbf9d
+--- /dev/null
++++ b/patch_condkd.py
+@@ -0,0 +1,114 @@
++"""CondKD+JiT v1. The teacher is owned by the training loop, outside DDP."""
++import math
++
++import torch
++from torch import nn
++import torch.nn.functional as F
++from torch.utils.checkpoint import checkpoint
++
++from model_jit import TimestepEmbedder
++
++
++def build_teacher(repo, weights, device):
++    if not repo or not weights:
++        raise ValueError("CondKD training needs --dino_repo and --dino_weights")
++    teacher = torch.hub.load(repo, "dinov2_vitb14", source="local", pretrained=False)
++    state = torch.load(weights, map_location="cpu", weights_only=True)
++    teacher.load_state_dict(state, strict=True)
++    return teacher.requires_grad_(False).eval().to(device)
++
++
++@torch.no_grad()
++def teacher_tokens(teacher, x):
++    """x is the clean, already cropped/flipped JiT minibatch in [-1, 1]."""
++    rgb = F.interpolate((x.float() + 1) * 0.5, size=(224, 224), mode="bicubic",
++                        align_corners=False, antialias=True).clamp_(0, 1)
++    mean = rgb.new_tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
++    std = rgb.new_tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
++    tokens = teacher.forward_features((rgb - mean) / std)["x_norm_patchtokens"]
++    if tokens.shape != (x.shape[0], 256, 768):
++        raise ValueError(f"Expected [B, 256, 768], got {tokens.shape}")
++    return tokens.float()
++
++
++def make_draw(tokens, t, noise=None):
++    """Normalize before splitting. Optional fixed noise is for paired diagnostics."""
++    b, n, d = tokens.shape
++    if d != 768 or t.shape != (b,):
++        raise ValueError("Expected teacher [B, N, 768] and image time [B]")
++    target = F.normalize(tokens.detach().float(), dim=-1, eps=1e-6) * math.sqrt(d)
++    clean = target.reshape(b, n, 12, 64)
++    if noise is None:
++        noise = torch.randn_like(clean)
++    if noise.shape != clean.shape:
++        raise ValueError("Feature noise must have shape [B, N, 12, 64]")
++    tau = t.float().view(b, 1, 1, 1)
++    return tau * clean + (1 - tau) * noise, noise
++
++
++class AdaBlock(nn.Module):
++    def __init__(self, width):
++        super().__init__()
++        self.norm = nn.LayerNorm(width, eps=1e-6, elementwise_affine=False)
++        self.mod = nn.Linear(width, 3 * width)
++        self.mlp = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, width))
++
++    def forward(self, x, c):
++        shift, scale, gate = self.mod(F.silu(c)).chunk(3, dim=-1)
++        return x + gate * self.mlp(self.norm(x) * (1 + scale) + shift)
++
++
++class PatchCondKD(nn.Module):
++    """All 12 groups are used. group_batch only sets the number processed together."""
++    def __init__(self, group_batch=12, use_checkpoint=False):
++        super().__init__()
++        if not 1 <= group_batch <= 12:
++            raise ValueError("--kd_group_batch must be between 1 and 12")
++        self.group_batch = group_batch
++        self.use_checkpoint = use_checkpoint
++        w = 320
++        self.student = nn.Sequential(nn.LayerNorm(768), nn.Linear(768, w))
++        self.time = TimestepEmbedder(w, frequency_embedding_size=128)
++        self.group = nn.Embedding(12, w)
++        self.input = nn.Linear(64, w)
++        self.blocks = nn.ModuleList([AdaBlock(w) for _ in range(2)])
++        self.norm = nn.LayerNorm(w, eps=1e-6, elementwise_affine=False)
++        self.mod = nn.Linear(w, 2 * w)
++        self.out = nn.Linear(w, 64)
++        for layer in self.modules():
++            if isinstance(layer, nn.Linear):
++                nn.init.xavier_uniform_(layer.weight)
++                nn.init.zeros_(layer.bias)
++        for layer in (self.time.mlp[0], self.time.mlp[2]):
++            nn.init.normal_(layer.weight, std=0.02)
++        for layer in (self.blocks[0].mod, self.blocks[1].mod, self.mod, self.out):
++            nn.init.zeros_(layer.weight)
++
++    def _group_sse(self, noisy, noise, base, ids):
++        x = self.input(noisy)
++        c = base + ids[None, None].to(dtype=base.dtype)
++        for block in self.blocks:
++            x = block(x, c)
++        shift, scale = self.mod(F.silu(c)).chunk(2, dim=-1)
++        pred = self.out(self.norm(x) * (1 + scale) + shift)
++        return (pred.float() - noise).square().sum(dim=(1, 2, 3))
++
++    def per_image(self, h, tokens, t, noise=None):
++        if h.shape != tokens.shape:
++            raise ValueError("Student and teacher patch grids must match")
++        noisy, noise = make_draw(tokens, t, noise)
++        base = self.student(h).unsqueeze(2) + self.time(t)[:, None, None, :]
++        # Draw once, outside recomputation. No sampling of channel groups.
++        total = noisy.new_zeros(h.shape[0])
++        for start in range(0, 12, self.group_batch):
++            sl = slice(start, start + self.group_batch)
++            inputs = (noisy[:, :, sl], noise[:, :, sl], base, self.group.weight[sl])
++            if self.use_checkpoint and self.training and torch.is_grad_enabled():
++                err = checkpoint(self._group_sse, *inputs, use_reentrant=False)
++            else:
++                err = self._group_sse(*inputs)
++            total = total + err
++        return total / (h.shape[1] * 12 * 64)
++
++    def forward(self, h, tokens, t):
++        return self.per_image(h, tokens, t).mean()
+diff --git a/smoke_condkd.py b/smoke_condkd.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d053474b534f8d71b142d660bf906cbebece5c41
+--- /dev/null
++++ b/smoke_condkd.py
+@@ -0,0 +1,76 @@
++"""Synthetic checks for the v1 patch. No weights or ImageNet required."""
++import argparse
++
++import torch
++
++from patch_condkd import PatchCondKD, make_draw, teacher_tokens
++
++
++def check_head():
++    torch.manual_seed(43)
++    h = torch.randn(2, 5, 768, requires_grad=True)
++    target = torch.randn(2, 5, 768, requires_grad=True)
++    t = torch.tensor([0.0, 1.0])
++    z, noise = make_draw(target, t)
++    assert z.shape == (2, 5, 12, 64)
++    torch.testing.assert_close(z[0], noise[0])
++    torch.testing.assert_close(z[1].square().mean((-2, -1)), torch.ones(5))
++    t = torch.tensor([0.16, 0.72])
++    head = PatchCondKD()
++    loss0 = head.per_image(h, target, t, noise)
++    torch.testing.assert_close(loss0, noise.square().mean((1, 2, 3)))
++
++    # Simulate nonzero weights after warm-up, so the condition path is active.
++    with torch.no_grad():
++        for layer in (head.out, head.mod, head.blocks[0].mod, head.blocks[1].mod):
++            layer.weight.normal_(std=0.01)
++    full = head.per_image(h, target, t, noise)
++    grad_full = torch.autograd.grad(full.mean(), h)[0]
++    head.group_batch = 5  # uneven partition: 5 + 5 + 2
++    head.use_checkpoint = True
++    split = head.per_image(h, target, t, noise)
++    torch.testing.assert_close(full, split, atol=1e-6, rtol=1e-5)
++    split.mean().backward()
++    torch.testing.assert_close(grad_full, h.grad, atol=1e-7, rtol=1e-4)
++    assert h.grad.norm() > 0 and target.grad is None
++    assert (head.group.weight.grad.norm(dim=1) > 0).all()
++
++    class TestTeacher:
++        def forward_features(self, rgb):
++            assert rgb.shape == (2, 3, 224, 224)
++            assert not torch.is_grad_enabled()
++            return {"x_norm_patchtokens": torch.ones(2, 256, 768)}
++
++    assert teacher_tokens(TestTeacher(), torch.zeros(2, 3, 256, 256)).shape == (2, 256, 768)
++    print("PASS: teacher interface, RMS, time endpoints, all groups, checkpoint and gradients")
++
++
++def check_backbone():
++    from main_jit import get_args_parser
++    from denoiser import Denoiser
++
++    args = get_args_parser().parse_args(["--condkd", "--kd_group_batch", "3", "--kd_checkpoint"])
++    model = Denoiser(args).cuda().train()
++    x = torch.randn(1, 3, 256, 256, device="cuda")
++    y = torch.tensor([4], device="cuda")
++    d = torch.randn(1, 256, 768, device="cuda")
++    t = torch.tensor([0.31], device="cuda")
++    with torch.no_grad():
++        plain = model.net(x, t, y)
++        pred, h = model.net(x, t, y, return_h4=True)
++        assert h.shape == d.shape
++        torch.testing.assert_close(pred, plain)
++    total, px, kd = model(x, y, d)
++    torch.testing.assert_close(total.detach(), px + 0.5 * kd)
++    total.backward()
++    assert model.kd.out.weight.grad.norm() > 0
++    assert model.net.final_layer.linear.weight.grad.norm() > 0
++    print("PASS: JiT-B/16 layer 4, unchanged pixel output, combined backward")
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--backbone", action="store_true", help="also exercise JiT on CUDA")
++    check_head()
++    if parser.parse_args().backbone:
++        check_backbone()
